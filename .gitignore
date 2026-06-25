@@ -1,0 +1,16 @@
+.env
+*.env
+google_token.json
+google_credentials.json
+tony_memory.json
+calendar.json
+notes.json
+todos.json
+reminders.json
+briefing.json
+tony_alerted.json
+tony_shortcuts.json
+push_token.json
+.DS_Store
+__pycache__/
+*.pyc
