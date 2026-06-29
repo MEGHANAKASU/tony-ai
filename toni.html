@@ -235,46 +235,23 @@
     padding: 40px 20px;
     text-align: center;
   }
-  /* Arc reactor ring animation */
+  /* Welcome logo */
   .welcome-logo {
     position: relative;
-    width: 90px; height: 90px;
     display: flex; align-items: center; justify-content: center;
+    margin-bottom: 8px;
   }
-  .arc-ring {
-    position: absolute;
-    border-radius: 50%;
-    border: 2px solid transparent;
-    animation: spin-ring linear infinite;
-  }
-  .arc-ring-1 {
-    width: 90px; height: 90px;
-    border-top-color: var(--accent);
-    border-right-color: var(--accent);
-    animation-duration: 3s;
-    box-shadow: 0 0 12px var(--glow-strong);
-  }
-  .arc-ring-2 {
-    width: 72px; height: 72px;
-    border-bottom-color: rgba(0,200,255,0.5);
-    border-left-color: rgba(0,200,255,0.5);
-    animation-duration: 2s;
-    animation-direction: reverse;
-  }
-  .arc-ring-3 {
-    width: 56px; height: 56px;
-    border-top-color: rgba(0,200,255,0.3);
-    animation-duration: 4s;
-  }
-  @keyframes spin-ring { to { transform: rotate(360deg); } }
   .welcome-logo-inner {
-    width: 44px; height: 44px;
-    border-radius: 50%;
-    background: #000;
+    width: 220px;
+    background: transparent;
     overflow: hidden;
     z-index: 1;
-    border: 1px solid var(--accent);
-    box-shadow: 0 0 16px var(--glow-strong), inset 0 0 10px var(--glow);
+  }
+  .welcome-logo-inner img {
+    width: 100%;
+    height: auto;
+    display: block;
+    filter: drop-shadow(0 0 18px rgba(0,200,255,0.35));
   }
   .welcome-title {
     font-size: 22px; font-weight: 700;
@@ -757,12 +734,9 @@
     <!-- Welcome — title and greeting filled by JS -->
     <div id="welcome">
       <div class="welcome-logo">
-        <div class="arc-ring arc-ring-1"></div>
-        <div class="arc-ring arc-ring-2"></div>
-        <div class="arc-ring arc-ring-3"></div>
         <div class="welcome-logo-inner" id="welcomeLogo"></div>
       </div>
-      <div class="welcome-title" id="welcomeTitle">TONI AI</div>
+      <div class="welcome-title" id="welcomeTitle"></div>
       <div class="welcome-sub">Your personal AI assistant. Ask me anything, set timers, search the web, manage your files, and more.</div>
       <div class="suggestions">
         <div class="suggestion" onclick="fillInput(this)">What\'s the weather today?</div>
@@ -872,8 +846,8 @@ Rules:
 const WAKE_WORDS    = ['tony', 'toni', 'hey tony', 'hey toni', 'ok tony', 'ok toni',
                        'hi tony', 'hi toni', 'hello tony', 'hello toni',
                        'yo tony', 'yo toni', 'tone', 'tonny', 'toné'];
-// Regex catches any accent variation: "tony", "toni", "tone-ee", "tonny", etc.
-const WAKE_REGEX    = /\bt[o0][nm][iy]?\b/i;
+// Regex catches accent variations: "tony", "toni", "t0ny" — requires the final i/y so "ton" never triggers
+const WAKE_REGEX    = /\bt[o0]n[iy]\b/i;
 const CONVO_TIMEOUT = 30000;
 
 // ── Settings ──────────────────────────────────────────────────────────────────
@@ -1017,7 +991,7 @@ function checkDailyReset() {
     // Archive: mark old conversations with their date so sidebar shows them clearly
     conversations = conversations.map(c => ({
       ...c,
-      title: c.date && c.date !== today ? `[${friendlyDate(c.date)}] ${c.title}` : c.title,
+      title: c.date && c.date !== today && !c.archived ? `[${friendlyDate(c.date)}] ${c.title}` : c.title,
       archived: c.date && c.date !== today ? true : c.archived,
     }));
     localStorage.setItem('toni_convos', JSON.stringify(conversations));
@@ -1103,10 +1077,18 @@ function getGreeting() {
 function setWelcomeGreeting() {
   const logoEl = document.getElementById('welcomeLogo');
   if (logoEl) {
-    fetch('/toni-avatar.png', {method:'HEAD'}).then(r => {
-      logoEl.innerHTML = r.ok
-        ? `<img src="/toni-avatar.png" style="width:100%;height:100%;object-fit:cover;border-radius:50%"/>`
-        : TONI_AVATAR_SVG.replace('width="34" height="34"', 'width="44" height="44"');
+    fetch('/toni-logo.png', {method:'HEAD'}).then(r => {
+      if (r.ok) {
+        logoEl.innerHTML = `<img src="/toni-logo.png" alt="Toni AI"/>`;
+      } else {
+        fetch('/toni-avatar.png', {method:'HEAD'}).then(r2 => {
+          logoEl.innerHTML = r2.ok
+            ? `<img src="/toni-avatar.png" alt="Toni AI" style="width:100px;height:auto;border-radius:50%"/>`
+            : TONI_AVATAR_SVG.replace('width="34" height="34"', 'width="44" height="44"');
+        }).catch(() => {
+          logoEl.innerHTML = TONI_AVATAR_SVG.replace('width="34" height="34"', 'width="44" height="44"');
+        });
+      }
     }).catch(() => {
       logoEl.innerHTML = TONI_AVATAR_SVG.replace('width="34" height="34"', 'width="44" height="44"');
     });
@@ -1181,7 +1163,7 @@ let _deferredInstallPrompt = null;
 
 function registerSW() {
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    navigator.serviceWorker.register('/sw.js').catch(e => console.warn('[Toni] Service worker failed:', e.message));
   }
 }
 
@@ -1390,7 +1372,8 @@ async function sendMessage() {
     const decoder = new TextDecoder();
     let full = '', buf = '';
 
-    while (true) {
+    let streamDone = false;
+    while (!streamDone) {
       const { done, value } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
@@ -1399,12 +1382,11 @@ async function sendMessage() {
       for (const line of lines) {
         if (!line.startsWith('data: ')) continue;
         const payload = line.slice(6);
-        if (payload === '[DONE]') { buf = ''; break; }
+        if (payload === '[DONE]') { buf = ''; streamDone = true; break; }
         try {
           const { token, error } = JSON.parse(payload);
           if (error) throw new Error(error);
           if (token) { full += token; bubble.textContent = full + '▌'; scrollBottom(); }
-          // textContent during stream, innerHTML when done
         } catch {}
       }
     }
@@ -1414,17 +1396,17 @@ async function sendMessage() {
     history.push({ role: 'assistant', content: full });
     saveConvo();
     if (voiceOutOn) await speak(full);  // await so mic only resumes after audio finishes
-    resumeVoice();
 
   } catch (err) {
     removeTyping();
     addMsg('assistant', `Connection issue, Boss — ${err.message}`);
     history.pop();
+  } finally {
+    resumeVoice();
+    isLoading = false;
+    document.getElementById('sendBtn').disabled = false;
+    inp.focus();
   }
-
-  isLoading = false;
-  document.getElementById('sendBtn').disabled = false;
-  inp.focus();
 }
 
 // ── TTS ───────────────────────────────────────────────────────────────────────
@@ -1708,8 +1690,8 @@ if (recog) {
       if (isWake) {
         _wakeTriggered = true;
         setTimeout(() => { _wakeTriggered = false; }, 3000); // reset after 3s
-        setVoice('active');
         stopListen();
+        setVoice('off'); // prevent onend from restarting mic during TTS
         speak('Yes Boss?').then(() => {
           setVoice('active');
           startListen();

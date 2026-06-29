@@ -1123,6 +1123,13 @@ def toni_avatar():
         return send_from_directory(os.path.dirname(__file__), 'toni-avatar.png')
     return '', 404
 
+@app.route("/toni-logo.png")
+def toni_logo():
+    path = os.path.join(os.path.dirname(__file__), 'toni-logo.png')
+    if os.path.exists(path):
+        return send_from_directory(os.path.dirname(__file__), 'toni-logo.png')
+    return '', 404
+
 @app.route("/network")
 def network_info():
     import socket
@@ -1346,12 +1353,17 @@ def _extract_send_parts(text):
                 return contact, body
     return None, None
 
+def _sanitize_applescript(s: str) -> str:
+    """Escape a string for safe embedding in an AppleScript double-quoted string."""
+    return s.replace('\\', '\\\\').replace('"', '\\"')
+
 def _lookup_phone(name):
     """Try to get phone number from Mac Contacts via osascript."""
     try:
+        safe_name = _sanitize_applescript(name)
         script = f'''
         tell application "Contacts"
-            set ps to (every person whose name contains "{name}")
+            set ps to (every person whose name contains "{safe_name}")
             if (count of ps) > 0 then
                 set p to item 1 of ps
                 set ph to (every phone of p)
@@ -2087,20 +2099,25 @@ def extract_timer_duration(text):
     if s: total += int(s.group(1))
     return total
 
+_timers_lock = threading.Lock()
+
 def start_timer(seconds, label="Timer"):
     timer_id = str(uuid.uuid4())[:8]
     end_time = time.time() + seconds
+    safe_label = _sanitize_applescript(label)
     def _fire():
         time.sleep(seconds)
         subprocess.run(['osascript', '-e',
-            f'display notification "{label} is done, Boss!" with title "⏱ TONY Timer" sound name "Glass"'])
+            f'display notification "{safe_label} is done, Boss!" with title "⏱ TONY Timer" sound name "Glass"'])
         subprocess.run(['osascript', '-e',
-            f'say "{label} is done Boss"'])
+            f'say "{safe_label} is done Boss"'])
         send_push("⏱ TONY Timer", f"{label} is done, Boss!")
-        TIMERS.pop(timer_id, None)
+        with _timers_lock:
+            TIMERS.pop(timer_id, None)
     t = threading.Thread(target=_fire, daemon=True)
     t.start()
-    TIMERS[timer_id] = {'thread': t, 'label': label, 'end': end_time}
+    with _timers_lock:
+        TIMERS[timer_id] = {'thread': t, 'label': label, 'end': end_time}
     return timer_id
 
 def handle_timer(text):
@@ -2108,7 +2125,8 @@ def handle_timer(text):
 
     # Check / cancel active timers
     if re.search(r'\b(check|my|status|cancel|stop)\b.*\btimer\b', t) or re.search(r'\btimer\b.*\b(status|done|left|remaining)\b', t):
-        active = {k: v for k, v in TIMERS.items() if isinstance(v, dict)}
+        with _timers_lock:
+            active = {k: v for k, v in TIMERS.items() if isinstance(v, dict)}
         if not active:
             return "No active timers, Boss."
         lines = []
@@ -2505,7 +2523,7 @@ def chat():
     except Exception as e:
         print("Error:", str(e))
         return jsonify({
-            "content": [{"type": "text", "text": f"Something went wrong, Boss: {str(e)}"}]
+            "content": [{"type": "text", "text": "Something went wrong, Boss. Please try again."}]
         }), 500
 
 # ── Streaming chat endpoint ───────────────────────────────────────────────────
@@ -2604,9 +2622,11 @@ def chat_stream():
             data = extract_reminder_with_ai(last_user)
             if data:
                 reminders = load_reminders()
-                reminders.append({**data, 'id': str(uuid.uuid4())[:8], 'fired': False})
+                reminders.append({**data, 'id': str(uuid.uuid4())[:8], 'fired': False, 'acknowledged': False})
                 save_reminders(reminders)
-                return quick(f"Reminder set for {data.get('time','later')}: {data.get('task','')}, Boss.")
+                when = data.get('datetime', 'later')
+                msg  = data.get('message', '')
+                return quick(f"Reminder set for {when}: {msg}, Boss.")
 
         # ── Context injections (weather, news, iMessage read) ────────────────
         _extra_ctx = []
@@ -2692,9 +2712,6 @@ def chat_stream():
                     groq_msgs.insert(i, {"role": "system", "content": search_ctx})
                 break
 
-        # Auto-extract memory from user message (async, doesn't slow response)
-        auto_extract_memory(last_user)
-
         def generate():
             with requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
@@ -2732,37 +2749,62 @@ def auto_extract_memory(user_msg: str):
     """Run async after each user turn — silently extracts memorable facts."""
     def _run():
         try:
+            store = load_memory_store()
+            existing = [f.get("fact", "") for f in store.get("facts", [])]
+            existing_str = "\n".join(f"- {f}" for f in existing) if existing else "None yet."
             prompt = (
-                "Look at this user message and decide if it contains a personal fact "
-                "worth remembering long-term (preferences, relationships, job, habits, "
-                "hobbies, health, goals). Ignore temporary plans or one-off requests.\n"
+                "You are a memory manager. The user just said something. Decide if it contains "
+                "a NEW personal fact worth saving long-term.\n\n"
+                "Rules:\n"
+                "- Only save EXPLICIT personal facts the user states about themselves (name, job, location, family, hobbies, preferences).\n"
+                "- NEVER save questions, commands, weather requests, search queries, or anything Toni said.\n"
+                "- NEVER save if a similar fact already exists in memory.\n"
+                "- NEVER save vague, unclear, or uncertain facts.\n"
+                "- If user corrects existing info (e.g. new name, new job), return: UPDATE: <new fact>\n"
+                "- If nothing new to save, return: NONE\n\n"
+                f"Existing memory:\n{existing_str}\n\n"
                 f'User said: "{user_msg}"\n\n'
-                "If there is a clear personal fact, return it as a short sentence starting "
-                "with 'User'. If nothing worth saving, return exactly: NONE\n"
-                "Examples:\n"
-                "  'I prefer dark mode' → User prefers dark mode\n"
-                "  'my sister is priya' → User's sister is named Priya\n"
-                "  'I work at Google in Hyderabad' → User works at Google in Hyderabad\n"
-                "  'set a timer for 5 min' → NONE\n"
-                "  'what is the weather' → NONE\n"
-                "Return ONLY the fact sentence or NONE."
+                "Return ONLY one of:\n"
+                "  - A short fact starting with 'User' (e.g. 'User works at Google in NYC')\n"
+                "  - UPDATE: <corrected fact>\n"
+                "  - NONE"
             )
             r = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers={"Authorization": f"Bearer {os.getenv('GROQ_API_KEY')}", "Content-Type": "application/json"},
-                json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "max_tokens": 60},
+                json={"model": "llama-3.3-70b-versatile", "messages": [{"role": "user", "content": prompt}], "max_tokens": 80},
                 timeout=6
             )
             fact = r.json()["choices"][0]["message"]["content"].strip()
             if not fact or fact.upper() == "NONE" or len(fact) < 6:
                 return
-            store = load_memory_store()
+
             facts = store.get("facts", [])
-            # Skip duplicates (case-insensitive)
-            if any(f.get("fact", "").lower() == fact.lower() for f in facts):
+
+            # Handle updates — replace the old conflicting fact
+            if fact.upper().startswith("UPDATE:"):
+                new_fact = fact[7:].strip()
+                # Remove any fact that shares the same topic keyword
+                topic_words = set(new_fact.lower().split()) - {"user", "is", "a", "the", "at", "in", "on", "and", "or", "not"}
+                facts = [f for f in facts if not any(w in f.get("fact","").lower() for w in topic_words)]
+                facts.append({"fact": new_fact, "source": "auto", "time": datetime.now().isoformat()})
+                store["facts"] = facts[-50:]
+                save_memory_store(store)
+                print(f"[AutoMemory] Updated: {new_fact}")
                 return
+
+            # Skip near-duplicates
+            fact_lower = fact.lower()
+            for existing_fact in facts:
+                ef = existing_fact.get("fact", "").lower()
+                # Simple overlap check: if 60%+ words match, it's a duplicate
+                fact_words = set(fact_lower.split())
+                ef_words = set(ef.split())
+                if fact_words and len(fact_words & ef_words) / len(fact_words) > 0.6:
+                    return
+
             facts.append({"fact": fact, "source": "auto", "time": datetime.now().isoformat()})
-            store["facts"] = facts[-100:]
+            store["facts"] = facts[-50:]
             save_memory_store(store)
             print(f"[AutoMemory] Saved: {fact}")
         except Exception as e:
